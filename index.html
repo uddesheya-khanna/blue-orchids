@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Blue orchids</title>
+<meta name="description" content="An animated bouquet of blue orchids drawn entirely in ASCII characters.">
+<meta name="theme-color" content="#02030a">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%AA%BB%3C/text%3E%3C/svg%3E">
+<style>
+  :root { color-scheme: dark; --bg: #02030a; --ink: #7f93d9; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: crosshair; }
+  .note {
+    position: fixed; left: max(16px, env(safe-area-inset-left)); bottom: max(14px, env(safe-area-inset-bottom));
+    font: 13px/1.4 ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    color: var(--ink); opacity: 0; pointer-events: none; transition: opacity 1.2s ease;
+  }
+  .note.show { opacity: .75; }
+  noscript { position: fixed; inset: 0; display: grid; place-items: center; color: var(--ink); font: 15px system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Animated ASCII bouquet of blue orchids" role="img"></canvas>
+<p class="note" id="note">Move through it to stir the air. Click to bloom again.</p>
+<noscript>This page needs JavaScript to draw the orchids.</noscript>
+
+<script>
+/* ===== Blue orchid bouquet : renderer core (pure maths, no DOM) =====
+   renderCells(scene, t, opts) fills scene.gIdx (glyph index) and scene.cR/cG/cB per cell.
+*/
+(function (root) {
+  'use strict';
+  const SX = 2, SY = 3, NSUB = SX * SY;               // samples per cell (columns x rows)
+  const PI = Math.PI;
+  const clamp = (x, a, b) => (x < a ? a : x > b ? b : x);
+  function smooth(e0, e1, x) { let t = (x - e0) / (e1 - e0); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
+  function pow8(x) { x *= x; x *= x; return x * x; }
+  function pow6(x) { const x2 = x * x; return x2 * x2 * x2; }
+  function sstep5(x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * x * (x * (x * 6 - 15) + 10); }   // very gentle ease in/out
+  function hash(n) { const v = Math.sin(n * 127.1 + 311.7) * 43758.5453; return v - Math.floor(v); }
+  const wrapPi = (a) => { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; };
+
+  const GLYPHS = ' .,\'`:;-_~=+*^"!|/\\()[]{}<>1ilIxzXo0O#%&@$8';
+  const GI = (ch) => GLYPHS.indexOf(ch);
+  const GHOST = [GI(' '), GI("'"), GI('!'), GI('i'), GI('l'), GI('I'), GI('|'), GI('|')];
+  const G_DOT = GI('.'), G_STAR = GI('*');
+  const STRUCT = ' .\'`,:;-_~=+*/\\|()<>'.split('').map(GI);   // glyphs for edge/shape matching
+  const TONE = ' .:-=+*xX#%&@'.split('').map(GI);             // plain tone ramp for flat areas
+
+  const PAL = {
+    blue:   [[24, 30, 150], [80, 120, 255], [190, 220, 255], [120, 60, 225]],
+    lip:    [[64, 22, 125], [150, 68, 210], [232, 192, 255], [195, 40, 175]],
+    green:  [[5, 42, 30], [24, 140, 84], [150, 236, 172], [60, 190, 120]],
+    bud:    [[30, 90, 90], [90, 150, 230], [200, 235, 255], [90, 80, 220]],
+    ribbon: [[30, 14, 80], [90, 50, 190], [190, 150, 255], [120, 70, 230]],
+  };
+  const GLOW = [30, 70, 205], SPORE = [135, 180, 255];
+
+  function rampC(p, s, o) {
+    let a, b, k;
+    if (s < 0.5) { a = p[0]; b = p[1]; k = s * 2; } else { a = p[1]; b = p[2]; k = s * 2 - 1; }
+    k = k < 0 ? 0 : k > 1 ? 1 : k;
+    o[0] = a[0] + (b[0] - a[0]) * k; o[1] = a[1] + (b[1] - a[1]) * k; o[2] = a[2] + (b[2] - a[2]) * k;
+  }
+
+  class Buf {
+    constructor(n) {
+      this.R = new Float32Array(n); this.G = new Float32Array(n); this.B = new Float32Array(n);
+      this.S = new Float32Array(n); this.C = new Float32Array(n);
+    }
+    clear() { this.R.fill(0); this.G.fill(0); this.B.fill(0); this.S.fill(0); this.C.fill(0); }
+    paint(i, r, g, b, a, sh, shadow) {
+      if (shadow > 0) {
+        const dk = 1 - 0.45 * shadow;
+        this.R[i] *= dk; this.G[i] *= dk; this.B[i] *= dk; this.S[i] *= dk;
+      }
+      if (a > 0) {
+        const ia = 1 - a;
+        this.R[i] = this.R[i] * ia + r * a; this.G[i] = this.G[i] * ia + g * a; this.B[i] = this.B[i] * ia + b * a;
+        this.S[i] = this.S[i] * ia + sh * a; this.C[i] = 1 - (1 - this.C[i]) * ia;
+      }
+    }
+  }
+
+  function createScene() { return { W: 0, H: 0, cw: 0, ch: 0 }; }
+
+  function ensure(S, W, H, cw, ch) {
+    if (S.W === W && S.H === H && S.cw === cw && S.ch === ch && S.front) return;
+    S.W = W; S.H = H; S.cw = cw; S.ch = ch;
+    S.Ws = W * SX; S.Hs = H * SY;
+    S.pxX = cw / SX; S.pxY = ch / SY;
+    S.Wpx = W * cw; S.Hpx = H * ch;
+    const portrait = S.Wpx / S.Hpx < 0.8;
+    S.sPx = Math.min(S.Hpx / 2, S.Wpx / (portrait ? 1.9 : 2.6)) * 0.84;          // pixels per world unit
+    S.xw = new Float32Array(S.Ws); S.yw = new Float32Array(S.Hs);
+    for (let j = 0; j < S.Ws; j++) S.xw[j] = ((j + 0.5) * S.pxX - S.Wpx / 2) / S.sPx;
+    for (let i = 0; i < S.Hs; i++) S.yw[i] = (S.Hpx / 2 - (i + 0.5) * S.pxY) / S.sPx;
+    const n = S.Ws * S.Hs;
+    S.front = new Buf(n); S.back = new Buf(n);
+    S.gIdx = new Uint8Array(W * H); S.cR = new Uint8Array(W * H); S.cG = new Uint8Array(W * H); S.cB = new Uint8Array(W * H);
+  }
+
+  function crop(S, xa, xb, ya, yb) {
+    S.j0 = Math.max(0, Math.floor((xa * S.sPx + S.Wpx / 2) / S.pxX));
+    S.j1 = Math.min(S.Ws, Math.ceil((xb * S.sPx + S.Wpx / 2) / S.pxX));
+    S.i0 = Math.max(0, Math.floor((S.Hpx / 2 - yb * S.sPx) / S.pxY));
+    S.i1 = Math.min(S.Hs, Math.ceil((S.Hpx / 2 - ya * S.sPx) / S.pxY));
+    return S.j1 > S.j0 && S.i1 > S.i0;
+  }
+
+  // ------------------------------------------------------------- petal maths
+  const O = new Float64Array(6);   // r,g,b,alpha,shade,shadow
+  const T = [0, 0, 0];
+
+  let CURL = 0, TOFF = 0;           // per-petal imperfections (set by the caller)
+  function petalEval(X, Y, cx, cy, c, s, ru, rv, ph, veins, ruf, t, pal) {
+    const dx = X - cx, dy = Y - cy;
+    const v = dx * c + dy * s;
+    const pv = v / rv;
+    if (pv < -1.25 || pv > 1.25) return false;
+    const tq = clamp((pv + 1) * 0.5, 0, 1);
+    const u = -dx * s + dy * c - CURL * ru * tq * tq;      // tip curls sideways a little
+    const taper = 0.5 + 0.5 * Math.sqrt(tq);
+    const pu = u / (ru * taper);
+    const r2 = pu * pu + pv * pv;
+    if (r2 > 1.7) return false;
+    const r = Math.sqrt(r2);
+    const th = Math.atan2(pv, pu);
+    const edge = 1 + ruf * Math.sin(7 * th + 1.3 * t + ph) + 0.025 * Math.sin(3 * th - t + ph)
+      + 0.035 * Math.sin(2 * th + ph * 1.7) + 0.025 * Math.sin(5 * th + ph * 2.9);   // uneven, slightly wavy edge
+    const d = r / edge;
+    const alpha = smooth(1.04, 0.84, d);                     // soft edge
+    const shadow = smooth(1.2, 1.02, d) * (1 - alpha);
+    if (alpha <= 0.001 && shadow <= 0.001) return false;
+    O[3] = alpha; O[5] = shadow;
+    if (alpha <= 0.001) { O[0] = O[1] = O[2] = 0; O[4] = 0; return true; }
+
+    const ang = Math.atan2(u, v + rv * 0.95);
+    const vein = pow8(0.5 + 0.5 * Math.cos(ang * veins));
+    const a1 = pv * 6.0 + pu * 4.6, a2 = pv * 6.0 - pu * 4.6;
+    let net = smooth(0.30, 0.04, Math.min(Math.abs(Math.sin(a1)), Math.abs(Math.sin(a2))));
+    net *= smooth(1.0, 0.72, d);
+    const fold = 0.5 + 0.5 * Math.sin(ang * 3.0 + pv * 2.5 + ph);
+    const light = 0.5 + 0.5 * ((-dx * 0.6 + dy * 0.8) / rv);
+    const rim = smooth(0.80, 1.0, d) * 0.40;
+    const bq = (v + rv) / (rv * 0.8);
+    const base = Math.exp(-bq * bq) * 0.06;
+    const tip = smooth(-0.3, 1.0, pv) * 0.30;
+    const shade = clamp(0.14 + 0.26 * light + 0.18 * fold + rim + base + tip + TOFF
+      - 0.20 * net * (1 - rim) - 0.12 * vein * (1 - rim), 0, 1);
+    rampC(pal, shade, T);
+    const k = clamp(0.40 * net + 0.22 * vein, 0, 1), tn = pal[3];
+    O[0] = T[0] * (1 - k) + tn[0] * k; O[1] = T[1] * (1 - k) + tn[1] * k; O[2] = T[2] * (1 - k) + tn[2] * k;
+    O[4] = shade;
+    return true;
+  }
+
+  // 5 rounded tepals (Vanda-style): angle, dist, across, along, veins
+  const TEP = [[-126, .50, .42, .52, 13], [-54, .50, .42, .52, 13], [90, .50, .41, .54, 12],
+               [162, .50, .44, .52, 14], [18, .50, .44, .52, 14]];
+  const TEP_DELAY = [0.06, 0.10, 0.0, 0.22, 0.26];          // sepals open first, side petals after
+  const NL = 8;
+  const L_cx = new Float64Array(NL), L_cy = new Float64Array(NL), L_c = new Float64Array(NL), L_s = new Float64Array(NL),
+        L_ru = new Float64Array(NL), L_rv = new Float64Array(NL), L_ph = new Float64Array(NL), L_ven = new Float64Array(NL),
+        L_ruf = new Float64Array(NL), L_rad = new Float64Array(NL), L_af = new Float64Array(NL),
+        L_curl = new Float64Array(NL), L_toff = new Float64Array(NL);
+  let FSC = 1;
+
+  // b = bloom progress 0..1 : closed bud -> petals swing outward one after another
+  function buildLayers(t, b, ph) {
+    const gsc = 0.30 + 0.70 * sstep5(b * 1.1);
+    FSC = gsc;
+    const fade = sstep5(b / 0.14);
+    for (let i = 0; i < 5; i++) {
+      const [a, dist, ru, rv, nv] = TEP[i];
+      const h1 = hash(ph * 7.3 + i * 1.9), h2 = hash(ph * 3.1 + i * 5.7 + 1.3), h3 = hash(ph * 1.7 + i * 2.3 + 2.1);
+      const o = sstep5((b - TEP_DELAY[i]) / 0.60);
+      const bud = PI / 2 + (i - 2) * 0.07;
+      const fin = a * PI / 180 + (h1 - 0.5) * 0.16 + 0.045 * Math.sin(0.9 * t + i * 1.7 + ph);
+      const p = bud + wrapPi(fin - bud) * o;
+      const br = 1 + 0.035 * Math.sin(1.1 * t + i * 2.1 + ph);
+      const dd = dist * (0.30 + 0.70 * o) * (1 + (h2 - 0.5) * 0.12) * gsc;
+      L_cx[i] = Math.cos(p) * dd; L_cy[i] = Math.sin(p) * dd;
+      L_c[i] = Math.cos(p); L_s[i] = Math.sin(p);
+      L_ru[i] = ru * (0.40 + 0.60 * o) * (1 + (h2 - 0.5) * 0.18) * gsc * br;
+      L_rv[i] = rv * (0.72 + 0.28 * o) * (1 + (h3 - 0.5) * 0.14) * gsc * br;
+      L_ph[i] = ph + i; L_ven[i] = nv; L_ruf[i] = 0.03 + 0.045 * h3;
+      L_af[i] = fade; L_curl[i] = (h1 - 0.5) * 0.34 * o; L_toff[i] = (h3 - 0.5) * 0.14;
+    }
+    const lo = sstep5((b - 0.30) / 0.55), lf = sstep5((b - 0.22) / 0.20);
+    for (let q = 0; q < 2; q++) {                      // lip side lobes
+      const i = 5 + q, sg = q === 0 ? -1 : 1, p = -PI / 2 + sg * (0.25 + 0.75 * lo);
+      L_cx[i] = sg * 0.10 * gsc * lo; L_cy[i] = -0.12 * gsc; L_c[i] = Math.cos(p); L_s[i] = Math.sin(p);
+      L_ru[i] = 0.07 * gsc * (0.4 + 0.6 * lo); L_rv[i] = 0.12 * gsc * (0.6 + 0.4 * lo);
+      L_ph[i] = ph + 9; L_ven[i] = 6; L_ruf[i] = 0.08; L_af[i] = lf; L_curl[i] = 0; L_toff[i] = 0;
+    }
+    for (let i = 0; i < 7; i++) { const m = Math.max(L_ru[i], L_rv[i]) * 1.4; L_rad[i] = m * m; }
+    const p = -PI / 2 + 0.05 * Math.sin(0.8 * t + ph);   // lip
+    L_cx[7] = 0; L_cy[7] = -0.14 * gsc; L_c[7] = Math.cos(p); L_s[7] = Math.sin(p);
+    L_ru[7] = 0.14 * gsc * (0.4 + 0.6 * lo); L_rv[7] = 0.22 * gsc * (0.6 + 0.4 * lo);
+    L_ph[7] = ph + 5; L_ven[7] = 8; L_ruf[7] = 0.07; L_af[7] = lf; L_curl[7] = 0; L_toff[7] = 0;
+    { const m = L_rv[7] * 1.4; L_rad[7] = m * m; }
+  }
+
+  function drawFlower(S, buf, cx, cy, R, rot, sx, t, b, ph) {
+    if (b < 0.01) return;
+    if (!crop(S, cx - R * 1.4, cx + R * 1.4, cy - R * 1.4, cy + R * 1.4)) return;
+    buildLayers(t, b, ph);
+    const c = Math.cos(rot), s = Math.sin(rot), invR = 1 / R, Ws = S.Ws;
+    const colR = 0.07 * FSC + 1e-6, colA = sstep5((b - 0.28) / 0.40), colY = 0.03 * FSC;
+    for (let i = S.i0; i < S.i1; i++) {
+      const Y = (S.yw[i] - cy) * invR;
+      for (let j = S.j0; j < S.j1; j++) {
+        const X = (S.xw[j] - cx) * invR;
+        const xr = (X * c + Y * s) / sx, yr = -X * s + Y * c;
+        if (xr * xr + yr * yr > 1.82) continue;
+        const idx = i * Ws + j;
+        for (let l = 0; l < NL; l++) {
+          const ex = xr - L_cx[l], ey = yr - L_cy[l];
+          if (ex * ex + ey * ey > L_rad[l]) continue;
+          CURL = L_curl[l]; TOFF = L_toff[l];
+          if (!petalEval(xr, yr, L_cx[l], L_cy[l], L_c[l], L_s[l], L_ru[l], L_rv[l], L_ph[l], L_ven[l], L_ruf[l], t, l >= 5 ? PAL.lip : PAL.blue)) continue;
+          let sh = O[4];
+          if (l >= 5) sh = clamp(sh * 0.8 + 0.22, 0, 1);
+          buf.paint(idx, O[0], O[1], O[2], O[3] * L_af[l], sh, O[5] * L_af[l]);
+        }
+        if (colA > 0) {                                  // column
+          const yy = yr - colY, d = Math.sqrt(xr * xr + yy * yy) / colR;
+          const a = smooth(1.0, 0.65, d) * colA;
+          if (a > 0) buf.paint(idx, 236, 246, 255, a, 1, 0);
+        }
+      }
+    }
+  }
+
+  // --------------------------------------------------------- greens & misc
+  function drawLeaf(S, buf, bx, by, phi, L, Wd, bend, t, ph, pal, af) {
+    if (L <= 0.02) return;
+    if (af === undefined) af = 1;
+    const c = Math.cos(phi), s = Math.sin(phi);
+    const mx = bx + c * L * 0.5, my = by + s * L * 0.5, rr = L * (Math.sqrt(0.25 + bend * bend) + 0.18);
+    if (!crop(S, mx - rr, mx + rr, my - rr, my + rr)) return;
+    const bd = bend + 0.10 * Math.sin(0.8 * t + ph);
+    for (let i = S.i0; i < S.i1; i++) {
+      const y = S.yw[i];
+      for (let j = S.j0; j < S.j1; j++) {
+        const x = S.xw[j], dx = x - bx, dy = y - by;
+        const v = dx * c + dy * s;
+        if (v <= 0 || v >= L) continue;
+        const sv = v / L;
+        let u = -dx * s + dy * c;
+        u -= bd * v * v / L;
+        u -= 0.012 * Math.sin(8 * sv + ph * 1.3);               // midrib wanders a little
+        if (u > Wd * 1.4 || u < -Wd * 1.4) continue;             // cheap reject before the width curve
+        const w = Wd * Math.pow(Math.max(Math.sin(PI * Math.pow(sv, 0.7)), 0), 0.85)
+          * (1 + 0.08 * Math.sin(10 * sv + ph * 2.3) + 0.04 * Math.sin(23 * sv + ph)) + 1e-3;   // wavy, uneven width
+        const r = Math.abs(u) / w;
+        if (r > 1.3) continue;
+        const a = smooth(1.04, 0.80, r) * af, shadow = smooth(1.25, 1.0, r) * (1 - a) * af;
+        const idx = i * S.Ws + j;
+        if (a <= 0.001) { if (shadow > 0.001) buf.paint(idx, 0, 0, 0, 0, 0, shadow); continue; }
+        const mq = u / (Wd * 0.06 + 1e-4), mid = Math.exp(-mq * mq);
+        const ven = pow6(0.5 + 0.5 * Math.cos(72 * v - 46 * Math.abs(u)));
+        const light = 0.5 - 0.5 * clamp(u / w, -1, 1);
+        const shade = clamp(0.16 + 0.26 * (1 - Math.pow(r, 1.5)) + 0.22 * mid + 0.18 * light
+          - 0.08 * ven * (1 - mid) + smooth(0.8, 1.0, r) * 0.15, 0, 1);
+        rampC(pal, shade, T);
+        buf.paint(idx, T[0], T[1], T[2], a, shade, shadow);
+      }
+    }
+  }
+
+  function drawStem(S, buf, x0, y0, x1, y1, bow, w, k) {
+    const pad = Math.abs(bow) + w * 3 + 0.02;
+    if (!crop(S, Math.min(x0, x1) - pad, Math.max(x0, x1) + pad, Math.min(y0, y1), Math.max(y0, y1))) return;
+    const dyy = y1 - y0 + 1e-6, slope = (x1 - x0) / dyy, wEff = w * Math.sqrt(1 + slope * slope);
+    for (let i = S.i0; i < S.i1; i++) {
+      const sv = (S.yw[i] - y0) / dyy;
+      if (sv <= 0 || sv >= 1) continue;
+      const xc = x0 + (x1 - x0) * sv + bow * Math.sin(PI * sv) + 0.008 * Math.sin(9 * sv + k * 1.7) * Math.sin(PI * sv);
+      for (let j = S.j0; j < S.j1; j++) {
+        const u = (S.xw[j] - xc) / wEff, au = Math.abs(u);
+        if (au > 1) continue;
+        const a = smooth(1.0, 0.7, au);
+        const shade = clamp(0.22 + 0.45 * Math.sqrt(clamp(1 - u * u, 0, 1)) - 0.18 * u, 0, 1);
+        rampC(PAL.green, shade, T);
+        buf.paint(i * S.Ws + j, T[0], T[1], T[2], a, shade, 0);
+      }
+    }
+  }
+
+  function drawRibbon(S, buf, cy, af) {
+    if (crop(S, -0.3, 0.3, cy - 0.12, cy + 0.12)) {
+      for (let i = S.i0; i < S.i1; i++) {
+        const yy = S.yw[i] - cy;
+        for (let j = S.j0; j < S.j1; j++) {
+          const X = S.xw[j];
+          const a = smooth(0.20, 0.16, Math.abs(X)) * smooth(0.065, 0.045, Math.abs(yy + 0.01 * Math.sin(X * 30)));
+          if (a <= 0) continue;
+          const shade = clamp(0.30 + 0.5 * (1 - Math.abs(yy) / 0.065) + 0.1 * Math.sin(X * 60), 0, 1);
+          rampC(PAL.ribbon, shade, T);
+          buf.paint(i * S.Ws + j, T[0], T[1], T[2], a * af, shade, 0);
+        }
+      }
+    }
+    for (const sg of [-1, 1]) {                        // bow tails
+      if (!crop(S, sg * 0.1 - 0.15, sg * 0.1 + 0.15, cy - 0.32, cy)) continue;
+      for (let i = S.i0; i < S.i1; i++) {
+        const Y = S.yw[i];
+        if (Y >= cy || Y <= cy - 0.3) continue;
+        for (let j = S.j0; j < S.j1; j++) {
+          const u = S.xw[j] - sg * (0.06 + 0.4 * (cy - Y) * 0.35), au = Math.abs(u);
+          const a = smooth(0.045, 0.03, au);
+          if (a <= 0) continue;
+          const shade = clamp(0.4 + 0.4 * (1 - au / 0.045), 0, 1);
+          rampC(PAL.ribbon, shade, T);
+          buf.paint(i * S.Ws + j, T[0], T[1], T[2], a * af, shade, 0);
+        }
+      }
+    }
+  }
+
+  function drawBud(S, buf, px, py, ang, rv, q, t, gs) {
+    if (!crop(S, px - 0.2, px + 0.2, py - 0.2, py + 0.2)) return;
+    CURL = 0; TOFF = 0;
+    const p = ang * PI / 180, c = Math.cos(p), s = Math.sin(p);
+    for (let i = S.i0; i < S.i1; i++) {
+      for (let j = S.j0; j < S.j1; j++) {
+        if (!petalEval(S.xw[j] - px, S.yw[i] - py, 0, 0, c, s, 0.045, rv, q, 3, 0.02, t, PAL.bud)) continue;
+        buf.paint(i * S.Ws + j, O[0], O[1], O[2], O[3] * gs, O[4], O[5]);
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ composition
+  const BASE = [0.0, -1.03];
+  const FRONT = [[0.00, 0.20, 0.40, 0.10, 0.95], [-0.64, 0.02, 0.33, 0.55, 0.80], [0.66, -0.03, 0.34, -0.50, 0.78],
+                 [-0.32, 0.66, 0.27, -0.28, 0.86], [0.34, 0.64, 0.28, 0.35, 0.88], [0.02, -0.40, 0.23, 0.15, 0.90]];
+  const BACK = [[-1.04, 0.38, 0.30, 0.45, 0.88], [1.06, 0.40, 0.31, -0.40, 0.88], [0.02, 0.90, 0.22, 0.05, 0.90],
+                [-0.98, -0.18, 0.25, 0.80, 0.84], [0.98, -0.16, 0.25, -0.80, 0.84]];
+  const BUDS = [[-0.80, 0.70], [0.82, 0.72]];
+  const LEAVES_BACK = [[152, 1.30, .13, .55], [128, 1.12, .12, .35], [104, 0.95, .10, .18],
+                       [76, 0.98, .10, -.18], [52, 1.14, .12, -.35], [28, 1.32, .13, -.55]];
+  const LEAVES_FRONT = [[204, 0.78, .115, .30], [-24, 0.80, .115, -.30], [170, 0.60, .09, .30], [10, 0.62, .09, -.30]];
+  const SMALL = [[-0.12, -0.30, 118, .38, .06, .2], [0.14, -0.28, 62, .38, .06, -.2],
+                 [-0.40, -0.05, 150, .30, .05, .2], [0.42, -0.08, 30, .30, .05, -.2]];
+  const FRONT_ORDER = [1, 2, 5, 0, 3, 4];
+  const STEMS = FRONT.map((f, k) => [f[0], f[1], k]).concat(BACK.map((b, k) => [b[0], b[1], 50 + k]));
+
+  const N_SP = 90;
+  const SP_X = [], SP_Y = [], SP_V = [], SP_P = [];
+  (function seed() {
+    let s = 12345; const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+    for (let i = 0; i < N_SP; i++) { SP_X.push(rnd()); SP_Y.push(rnd()); SP_V.push(0.010 + rnd() * 0.03); SP_P.push(rnd() * 6.28); }
+  })();
+
+  const ss1 = (x) => { x = clamp(x, 0, 1); return x * x * (3 - 2 * x); };
+  const TP = [0, 0];
+  const tv = new Float64Array(NSUB);
+
+  function renderCells(S, t, opts) {
+    const { W, H, Ws } = S;
+    const intro = opts.intro !== false;
+    const wind = opts.wind || 0;
+    const sigs = opts.sigs, nG = GLYPHS.length;
+    S.front.clear(); S.back.clear();
+    const front = S.front, back = S.back;
+    const gs = intro ? sstep5(t / 4.2) : 1;                 // stems rise slowly
+    const sw = (k, amp) => (amp === undefined ? 0.02 : amp) * Math.sin(0.7 * t + k);
+    const tip = (cx, cy, k) => {
+      const x = cx + (sw(k) + wind * 0.05) * (cy + 1.0);
+      TP[0] = BASE[0] + (x - BASE[0]) * gs; TP[1] = BASE[1] + (cy - BASE[1]) * gs;
+      return TP;
+    };
+    const E = (delay, dur) => (intro ? sstep5((t - delay) / dur) : 1);
+    const bloomOf = (delay, dur) => (intro ? clamp((t - delay) / dur, 0, 1) : 1);
+    const fadeOf = (e) => (intro ? sstep5(e * 5) : 1);
+    // leaves start folded up along the stem, then unfurl and curl outwards
+    const leaf = (phiDeg, L, Wd, bd, bx, by, ph, delay, dur) => {
+      const e = E(delay, dur);
+      if (e <= 0.002) return;
+      const p0 = 90 + (phiDeg - 90) * 0.35;
+      const ang = (p0 + (phiDeg - p0) * e) * PI / 180;
+      drawLeaf(S, front, bx, by, ang, L * e, Wd * (0.35 + 0.65 * e), bd * (1 + 1.2 * (1 - e)) + wind * 0.04, t, ph, PAL.green, fadeOf(e));
+    };
+
+    // ghost layer (back flowers)
+    BACK.forEach(([cx, cy, R, rot, sx], k) => {
+      const [px, py] = tip(cx, cy, k + 20);
+      drawFlower(S, back, px, py, R, rot + sw(k, 0.05) + wind * 0.06, sx, t * 0.85 + 2, bloomOf(3.6 + 0.4 * k, 5.5), 3.1 + k);
+    });
+
+    // greens, stems, ribbon
+    LEAVES_BACK.forEach(([phi, L, Wd, bd], k) => leaf(phi, L, Wd, bd, BASE[0], BASE[1] + 0.05, k, 0.4 + 0.28 * k, 4.2));
+    SMALL.forEach(([cx, cy, phi, L, Wd, bd], k) => leaf(phi, L, Wd, bd, cx * gs, cy * gs - 0.1 * (1 - gs), k + 5, 1.2 + 0.25 * k, 3.6));
+    STEMS.forEach(([cx, cy, k]) => {
+      const [px, py] = tip(cx, cy - 0.04, k);
+      drawStem(S, front, BASE[0], BASE[1], px, py, 0.05 * (cx > 0 ? 1 : -1) * Math.min(Math.abs(cx), 1), 0.016, k);
+    });
+    BUDS.forEach(([bx, by], k) => {
+      const [px, py] = tip(bx, by, 30 + k), sg = bx > 0 ? 1 : -1;
+      drawStem(S, front, BASE[0], BASE[1], px, py, 0.10 * sg, 0.012, k + 30);
+      [[0, 0, 90], [-0.06 * sg, -0.12, 120], [0.05 * sg, -0.20, 60]].forEach(([ox, oy, ang], q) =>
+        drawBud(S, front, px + ox, py + oy, ang, 0.085 * (1 - 0.15 * q), q, t, gs));
+    });
+    drawRibbon(S, front, -0.80, intro ? sstep5((t - 1.8) / 1.8) : 1);
+
+    // hero flowers
+    FRONT_ORDER.forEach((k, n) => {
+      const [cx, cy, R, rot, sx] = FRONT[k];
+      const [px, py] = tip(cx, cy, k);
+      drawFlower(S, front, px, py, R, rot + sw(k, 0.05) + wind * 0.06, sx, t, bloomOf(2.4 + 0.45 * n, 5.0), 0.9 * k);
+    });
+    LEAVES_FRONT.forEach(([phi, L, Wd, bd], k) =>
+      leaf(phi, L, Wd, bd, BASE[0] + 0.02 * ((k % 2) * 2 - 1), BASE[1] + 0.02, k + 9, 1.6 + 0.35 * k, 4.2));
+
+    // -------- down-sample to cells + glyph matching
+    const FR = front.R, FG = front.G, FB = front.B, FS = front.S, FC = front.C;
+    const BR = back.R, BG = back.G, BB = back.B, BS = back.S, BC = back.C;
+    const pulse = (0.75 + 0.25 * Math.sin(1.3 * t)) * (intro ? sstep5((t - 2.5) / 5) : 1);   // glow arrives with the flowers
+    const gIdx = S.gIdx, cR = S.cR, cG = S.cG, cB = S.cB;
+    for (let r = 0; r < H; r++) {
+      const shim = 0.72 + 0.28 * Math.sin(r * 0.8 - t * 2.0);
+      const yw = (S.Hpx / 2 - (r + 0.5) * S.ch) / S.sPx;
+      for (let c = 0; c < W; c++) {
+        let covS = 0, sr = 0, sg_ = 0, sb = 0, vsum = 0, bcov = 0, br = 0, bgc = 0, bb = 0, bv = 0;
+        let tmax = 0;
+        for (let sy = 0; sy < SY; sy++) {
+          const rowBase = (r * SY + sy) * Ws + c * SX;
+          for (let sx = 0; sx < SX; sx++) {
+            const i = rowBase + sx, k = sy * SX + sx;
+            const cv = FC[i];
+            covS += cv; sr += FR[i] * cv; sg_ += FG[i] * cv; sb += FB[i] * cv;
+            const V = FS[i] * cv;
+            const tone = clamp((V - 0.10) / 0.62, 0, 1);
+            const tt = tone > 0 ? Math.pow(tone, 0.85) : 0;
+            tv[k] = tt; vsum += tt; if (tt > tmax) tmax = tt;
+            const bc = BC[i]; bcov += bc; br += BR[i] * bc; bgc += BG[i] * bc; bb += BB[i] * bc; bv += BS[i] * bc;
+          }
+        }
+        const o = r * W + c;
+        const meanCov = covS / NSUB;
+        if (meanCov >= 0.06 && tmax >= 0.03) {
+          const mt = vsum / NSUB, inv = 1 / Math.max(covS, 1e-3);
+          let vr = 0;
+          for (let k = 0; k < NSUB; k++) { const d = tv[k] - mt; vr += d * d; }
+          let best = 0, bestE = 1e9;
+          if (meanCov >= 0.80 && vr < 0.14) {              // interior: pure tone ramp
+            for (let q = 0; q < TONE.length; q++) {
+              const g = TONE[q], off = g * NSUB; let m = 0;
+              for (let k = 0; k < NSUB; k++) m += sigs[off + k];
+              const e = Math.abs(mt - m / NSUB);
+              if (e < bestE) { bestE = e; best = g; }
+            }
+          } else {                                          // silhouette / strong edge: match the shape
+            for (let q = 0; q < STRUCT.length; q++) {
+              const g = STRUCT[q], off = g * NSUB; let e = 0, m = 0;
+              for (let k = 0; k < NSUB; k++) { const d = tv[k] - sigs[off + k]; e += d * d; m += sigs[off + k]; }
+              const dm = mt - m / NSUB;
+              e += 3 * NSUB * dm * dm;                      // keep overall tone honest
+              if (e < bestE) { bestE = e; best = g; }
+            }
+          }
+          const bright = (1.02 + 0.95 * mt) * (meanCov < 0.72 ? 1.15 : 1.0);
+          gIdx[o] = best;
+          cR[o] = clamp(sr * inv * bright, 0, 255); cG[o] = clamp(sg_ * inv * bright, 0, 255); cB[o] = clamp(sb * inv * bright, 0, 255);
+          continue;
+        }
+        // ghost layer: dim vertical strokes on even columns
+        const gcov = bcov / NSUB;
+        if (gcov >= 0.08 && (c & 1) === 0) {
+          const Vg = clamp((bv / NSUB) * shim, 0, 1);
+          const gi = Math.min(GHOST.length - 1, Math.floor(Math.pow(Vg, 0.9) * (GHOST.length - 0.01)));
+          if (GHOST[gi] !== 0) {
+            const inv = 1 / Math.max(bcov, 1e-3);
+            gIdx[o] = GHOST[gi];
+            cR[o] = clamp(br * inv * 0.62 + 20, 0, 255); cG[o] = clamp(bgc * inv * 0.62 + 10, 0, 255); cB[o] = clamp(bb * inv * 0.62 + 44, 0, 255);
+            continue;
+          }
+        }
+        // halo sparkle
+        const xw = ((c + 0.5) * S.cw - S.Wpx / 2) / S.sPx;
+        const hy = (yw - 0.2) / 0.8;
+        const halo = Math.exp(-(xw * xw + hy * hy)) * pulse;
+        let hs = Math.sin(r * 12.9898 + c * 78.233) * 43758.5453; hs -= Math.floor(hs);
+        if (halo * (0.35 + hs) > 0.62) {
+          gIdx[o] = G_DOT; const m = 0.8 + halo * 0.9;
+          cR[o] = clamp(GLOW[0] * m, 0, 255); cG[o] = clamp(GLOW[1] * m, 0, 255); cB[o] = clamp(GLOW[2] * m, 0, 255);
+        } else gIdx[o] = 0;
+      }
+    }
+
+    // drifting spores
+    for (let k = 0; k < N_SP; k++) {
+      const x = Math.floor(((SP_X[k] * W + 5 * Math.sin(t * 0.4 + SP_P[k])) % W + W) % W);
+      let yy = (SP_Y[k] - t * SP_V[k]) % 1.0; if (yy < 0) yy += 1;
+      const y = Math.min(H - 1, Math.floor(yy * H));
+      const tw = 0.5 + 0.5 * Math.sin(t * 2.0 + SP_P[k] * 5);
+      const o = y * W + x, g = gIdx[o];
+      if (tw > 0.5 && (g === 0 || g === G_DOT)) {
+        gIdx[o] = tw < 0.8 ? G_DOT : G_STAR;
+        const m = 0.4 + 0.6 * tw;
+        cR[o] = SPORE[0] * m; cG[o] = SPORE[1] * m; cB[o] = SPORE[2] * m;
+      }
+    }
+    return S;
+  }
+
+  root.OrchidCore = { createScene, ensure, renderCells, GLYPHS, SX, SY, NSUB };
+  if (typeof module !== 'undefined') module.exports = root.OrchidCore;
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+<script>
+(function () {
+  'use strict';
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const note = document.getElementById('note');
+  const FONT = 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace';
+  const BG = '#02030a';
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const G = OrchidCore.GLYPHS, NSUB = OrchidCore.NSUB;
+
+  let fsBoost = 0;                       // grows if the device is too slow
+  let S = OrchidCore.createScene();
+  let sigs = null, cw = 8, ch = 15, fs = 12, dpr = 1, W = 0, H = 0, cols = 0, rows = 0, dirty = true;
+
+  // ---- glyph shape signatures, measured with the real font on this device
+  function computeSigs() {
+    const cv = document.createElement('canvas');
+    cv.width = cw; cv.height = ch;
+    const x = cv.getContext('2d', { willReadFrequently: true });
+    x.font = fs + 'px ' + FONT; x.textBaseline = 'middle'; x.fillStyle = '#fff';
+    const out = new Float32Array(G.length * NSUB), means = [];
+    for (let g = 0; g < G.length; g++) {
+      x.fillStyle = '#000'; x.fillRect(0, 0, cw, ch);
+      x.fillStyle = '#fff'; x.fillText(G[g], 0, ch / 2);
+      const d = x.getImageData(0, 0, cw, ch).data;
+      let m = 0;
+      for (let sy = 0; sy < 3; sy++) for (let sx = 0; sx < 2; sx++) {
+        const x0 = Math.floor(sx * cw / 2), x1 = Math.max(x0 + 1, Math.floor((sx + 1) * cw / 2));
+        const y0 = Math.floor(sy * ch / 3), y1 = Math.max(y0 + 1, Math.floor((sy + 1) * ch / 3));
+        let sum = 0, n = 0;
+        for (let yy = y0; yy < y1; yy++) for (let xx = x0; xx < x1; xx++) { sum += d[(yy * cw + xx) * 4]; n++; }
+        const v = sum / n / 255; out[g * NSUB + sy * 2 + sx] = v; m += v;
+      }
+      means.push(m / NSUB);
+    }
+    const top = Math.max.apply(null, means) || 1;
+    for (let i = 0; i < out.length; i++) out[i] = Math.min(1, out[i] / top);
+    return out;
+  }
+
+  function layout() {
+    W = window.innerWidth; H = window.innerHeight;
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    fs = Math.max(6, Math.min(16, Math.round(Math.min(W / 135, H / 54)) + fsBoost));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.font = fs + 'px ' + FONT;
+    cw = Math.max(4, Math.round(ctx.measureText('M').width));
+    ch = Math.round(fs * 1.25);
+    cols = Math.max(20, Math.floor(W / cw)); rows = Math.max(12, Math.floor(H / ch));
+    OrchidCore.ensure(S, cols, rows, cw, ch);
+    sigs = computeSigs();
+    ctx.font = fs + 'px ' + FONT; ctx.textBaseline = 'middle';
+    dirty = false;
+  }
+
+  // ---- drawing
+  const styleCache = new Array(32768);
+  function style(r, g, b) {
+    const k = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
+    return styleCache[k] || (styleCache[k] = 'rgb(' + ((r >> 3) << 3) + ',' + ((g >> 3) << 3) + ',' + ((b >> 3) << 3) + ')');
+  }
+  function draw() {
+    ctx.fillStyle = BG; ctx.fillRect(0, 0, W, H);
+    const ox = Math.floor((W - cols * cw) / 2), oy = Math.floor((H - rows * ch) / 2);
+    const gi = S.gIdx, R = S.cR, Gc = S.cG, B = S.cB;
+    let last = -1;
+    for (let r = 0; r < rows; r++) {
+      const y = oy + r * ch + ch / 2;
+      for (let c = 0; c < cols; c++) {
+        const o = r * cols + c, g = gi[o];
+        if (!g) continue;
+        const k = ((R[o] >> 3) << 10) | ((Gc[o] >> 3) << 5) | (B[o] >> 3);
+        if (k !== last) { ctx.fillStyle = style(R[o], Gc[o], B[o]); last = k; }
+        ctx.fillText(G[g], ox + c * cw, y);
+      }
+    }
+  }
+
+  // ---- interaction: pointer position becomes a gentle wind
+  let windTarget = 0, wind = 0, t0 = performance.now(), lastMove = 0;
+  function onMove(e) {
+    const p = e.touches ? e.touches[0] : e;
+    windTarget = Math.max(-1, Math.min(1, (p.clientX / W - 0.5) * 2.2));
+    lastMove = performance.now();
+    if (note.classList.contains('show')) note.classList.remove('show');
+  }
+  window.addEventListener('pointermove', onMove, { passive: true });
+  window.addEventListener('touchmove', onMove, { passive: true });
+  canvas.addEventListener('pointerdown', function () { t0 = performance.now(); });   // bloom again
+  window.addEventListener('resize', function () { dirty = true; if (reduced) requestAnimationFrame(still); });
+
+  // ---- main loop with adaptive quality
+  let prev = 0, ema = 16, slow = 0;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (now - prev < 33) return;                       // ~30 fps is plenty for this
+    prev = now;
+    if (dirty) layout();
+    const t = (now - t0) / 1000;
+    if (now - lastMove > 2500) windTarget = 0;
+    const breeze = 0.12 * Math.sin(t * 0.35);
+    wind += (windTarget + breeze - wind) * 0.07;
+    const a = performance.now();
+    OrchidCore.renderCells(S, t, { sigs: sigs, wind: wind, intro: true });
+    draw();
+    const cost = performance.now() - a;
+    ema = ema * 0.9 + cost * 0.1;
+    slow = ema > 55 ? slow + 1 : 0;
+    if (slow > 40 && fs < 16) { fsBoost++; slow = 0; ema = 20; dirty = true; }   // too slow: fewer, larger cells
+  }
+
+  function still() {
+    if (dirty) layout();
+    OrchidCore.renderCells(S, 9, { sigs: sigs, wind: 0, intro: false });
+    draw();
+  }
+
+  layout();
+  if (reduced) {
+    still();
+  } else {
+    requestAnimationFrame(frame);
+    setTimeout(function () { note.classList.add('show'); }, 4500);
+    setTimeout(function () { note.classList.remove('show'); }, 12000);
+  }
+})();
+</script>
+</body>
+</html>
